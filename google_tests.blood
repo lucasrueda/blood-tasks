@@ -1,0 +1,45 @@
+namespace blood_tasks
+
+test "pkce challenge matches RFC 7636 appendix B" {
+    assert pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+}
+
+test "client_secret.json decodes and ignores extra fields" {
+    let raw = r#"{"installed":{"client_id":"id1","client_secret":"s1","project_id":"p","redirect_uris":["http://localhost"]}}"#
+    let f = std.json.decode<ClientFile>(raw)?
+    assert f.installed.client_id == "id1" && f.installed.client_secret == "s1"
+}
+
+test "auth url carries the PKCE challenge and encoded redirect" {
+    let u = auth_url(Client { client_id: "cid", client_secret: "x" }, "http://127.0.0.1:5000", "chal", "st")
+    assert u.starts_with("https://accounts.google.com/o/oauth2/v2/auth?client_id=cid&")
+    assert u.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A5000")
+    assert u.contains("code_challenge=chal&code_challenge_method=S256")
+    assert !u.contains("x")
+}
+
+test "callback code is read and state checked" {
+    let req = "GET /?state=abc&code=4%2F0AQ&scope=email HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+    assert callback_code(req, "abc")? == "4/0AQ"
+    let bad = try callback_code(req, "zzz")
+    assert bad.is_err()
+    let denied = try callback_code("GET /?error=access_denied&state=abc HTTP/1.1\r\n", "abc")
+    assert denied.is_err()
+}
+
+test "tasks page decodes with missing optional fields" {
+    let raw = r#"{"kind":"tasks#tasks","items":[{"id":"t1","title":"Milk","status":"needsAction"},{"id":"t2","title":"Done","status":"completed","notes":"n"}]}"#
+    let p = std.json.decode<TaskPage>(raw)?
+    assert p.items.len() == 2 && p.nextPageToken.is_empty()
+    assert !p.items[0].done() && p.items[1].done()
+    let empty = std.json.decode<TaskPage>(r#"{"kind":"tasks#tasks"}"#)?
+    assert empty.items.len() == 0
+}
+
+test "list tasks follows pages through a stub" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/tasks/v1/lists/L1/tasks", 200, r#"{"items":[{"id":"a","title":"A","status":"needsAction"}]}"#)
+        let ts = list_tasks("tok", "L1")?
+        assert ts.len() == 1 && ts[0].title == "A"
+    }
+}

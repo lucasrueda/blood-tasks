@@ -1,0 +1,53 @@
+namespace blood_tasks
+
+priv fn signed_in_state() -> State {
+    let s = State { dir: "/cfg" }
+    s.accounts.push(Acct { email: "a@x.com", refresh_token: "r", access: "tok", access_at: 0 })
+    s.lists.push(TaskList { id: "L1", title: "My Tasks" })
+    s.tasks.push(Task { id: "t1", title: "Milk", status: "needsAction" })
+    s
+}
+
+priv fn deliver(mut s: State, move msg: Msg)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random, http.Client } {
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, move msg, mut cmds)
+    // Run the scheduled network op, as the window loop would a moment later.
+    loop {
+        let .Some(e) = cmds.pop() else { break }
+        match move e {
+            .After { msg: next, .. } => update(mut s, move next, mut cmds)
+            .Send { msg: next } => update(mut s, move next, mut cmds)
+            _ => {}
+        }
+    }
+}
+
+test "create, toggle and delete go through the Tasks API" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Process.Test, std.sys.Net.Live, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/tasks/v1/lists/L1/tasks", 200, r#"{"id":"t2","title":"Eggs","status":"needsAction"}"#)
+        http.ClientStubCtrl.on_patch("/tasks/v1/lists/L1/tasks/t1", 200, r#"{"id":"t1","title":"Milk","status":"completed"}"#)
+        http.ClientStubCtrl.on_delete("/tasks/v1/lists/L1/tasks/t1", 204, "")
+        let s = signed_in_state()
+
+        deliver(mut s, Msg.Draft("  Eggs "))
+        deliver(mut s, Msg.Create)
+        assert s.tasks.len() == 2 && s.tasks[0].title == "Eggs" && s.draft.is_empty()
+
+        deliver(mut s, Msg.Toggle(1))
+        assert s.tasks[1].done() && !s.busy
+
+        deliver(mut s, Msg.Delete(1))
+        assert s.tasks.len() == 1 && s.tasks[0].id == "t2"
+        assert s.status == "Deleted."
+    }
+}
+
+test "an API failure shows in the status line" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Process.Test, std.sys.Net.Live, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_delete("/tasks/v1/lists/L1/tasks/t1", 403, r#"{"error":"forbidden"}"#)
+        let s = signed_in_state()
+        deliver(mut s, Msg.Delete(0))
+        assert s.tasks.len() == 1 && s.status.starts_with("Error:") && !s.busy
+    }
+}

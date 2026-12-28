@@ -1,0 +1,262 @@
+namespace blood_tasks
+
+// App state and the update function. Network work runs inside `update`: an action first sets a
+// "working" status and schedules `Msg.Run(op)` a millisecond later, so the window repaints
+// before the (blocking) request starts.
+
+/// An access token is refreshed after 50 minutes (Google issues them for 60).
+priv const TOKEN_TTL_NS: u64 = 3_000_000_000_000
+
+pub struct Acct {
+    pub email: str
+    pub refresh_token: str
+    pub access: str = ""
+    pub access_at: u64 = 0
+}
+
+pub struct State {
+    pub dir: str
+    pub accounts: Vec<Acct> = []
+    pub acct: u64 = 0
+    pub lists: Vec<TaskList> = []
+    pub list: u64 = 0
+    pub tasks: Vec<Task> = []
+    pub draft: str = ""
+    pub editing: str = ""
+    pub edit_text: str = ""
+    pub status: str = ""
+    pub busy: bool = false
+}
+
+pub enum Op {
+    SignIn
+    LoadLists
+    LoadTasks
+    Create { title: str }
+    Toggle { id: str, done: bool }
+    Rename { id: str, title: str }
+    Delete { id: str }
+}
+
+pub enum Msg {
+    AddAccount
+    PickAccount(u64)
+    RemoveAccount(u64)
+    PickList(u64)
+    Refresh
+    Draft(str)
+    Create
+    Toggle(u64)
+    StartEdit(u64)
+    EditText(str)
+    SaveEdit
+    CancelEdit
+    Delete(u64)
+    Run(Op)
+}
+
+pub fn State.load(dir: str) -> State needs { std.sys.Fs } {
+    let s = State { dir: dir.clone() }
+    match try load_accounts(dir) {
+        .Ok(saved) => for a in saved { s.accounts.push(Acct { email: a.email.clone(), refresh_token: a.refresh_token.clone() }) }
+        .Err(AppError { message }) => s.status = message
+    }
+    if s.accounts.is_empty() && s.status.is_empty() { s.status = "Add a Google account to start." }
+    s
+}
+
+priv fn saved(s: State) -> Vec<SavedAccount> {
+    let out: Vec<SavedAccount> = []
+    for a in s.accounts { out.push(SavedAccount { email: a.email.clone(), refresh_token: a.refresh_token.clone() }) }
+    out
+}
+
+pub fn State.list_id(s: State) -> str {
+    if s.lists.get_view(s.list) is .Some(l) { l.id.clone() } else { "" }
+}
+
+/// A fresh access token for the selected account, refreshing it when old.
+priv fn token(mut s: State) -> str needs { std.sys.Fs, std.sys.Clock, http.Client } fails { AppError } {
+    if s.acct >= s.accounts.len() { fail AppError { message: "No account selected." } }
+    let now = std.sys.Clock.now()
+    let a = s.accounts[s.acct].clone()
+    if !a.access.is_empty() && now - a.access_at < TOKEN_TTL_NS { return a.access }
+    let c = load_client(s.dir)?
+    let t = refresh_access(c, a.refresh_token)?
+    s.accounts[s.acct].access = t.access_token.clone()
+    s.accounts[s.acct].access_at = now
+    t.access_token.clone()
+}
+
+priv fn start(mut s: State, mut cmds: ui.Cmds<Msg>, label: str, move op: Op) {
+    if s.busy { return }
+    s.busy = true
+    s.status = label.clone()
+    cmds.after(std.time.millis(1), Msg.Run(move op))
+}
+
+priv fn find_task(s: State, id: str) -> Option<u64> {
+    for i in 0..s.tasks.len() { if s.tasks[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Runs one network operation and folds its result into the state.
+priv fn run(mut s: State, move op: Op, mut cmds: ui.Cmds<Msg>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random, http.Client }
+    fails { AppError } {
+    match move op {
+        .SignIn => {
+            let c = load_client(s.dir)?
+            let got = sign_in(c)?
+            let accs = saved(s)
+            let ix = upsert_account(mut accs, SavedAccount { email: got.email.clone(), refresh_token: got.refresh_token.clone() })
+            save_accounts(s.dir, accs)?
+            if ix == s.accounts.len() {
+                s.accounts.push(Acct { email: got.email.clone(), refresh_token: got.refresh_token.clone() })
+            } else {
+                s.accounts[ix] = Acct { email: got.email.clone(), refresh_token: got.refresh_token.clone() }
+            }
+            s.acct = ix
+            s.status = "Signed in as ${got.email}."
+            start(mut s, mut cmds, "Loading lists…", .LoadLists)
+        }
+        .LoadLists => {
+            let tok = token(mut s)?
+            s.lists = list_tasklists(tok)?
+            if s.list >= s.lists.len() { s.list = 0 }
+            s.tasks = []
+            s.status = "${s.lists.len()} lists"
+            if !s.lists.is_empty() { start(mut s, mut cmds, "Loading tasks…", .LoadTasks) }
+        }
+        .LoadTasks => {
+            let tok = token(mut s)?
+            s.tasks = list_tasks(tok, s.list_id())?
+            let open: u64 = 0
+            for t in s.tasks { if !t.done() { open += 1 } }
+            s.status = "$open open, ${s.tasks.len() - open} done"
+        }
+        .Create { title } => {
+            let tok = token(mut s)?
+            let t = create_task(tok, s.list_id(), title)?
+            let rest = std.mem.take(mut s.tasks)
+            s.tasks.push(move t)
+            for x in rest { s.tasks.push(x.clone()) }
+            s.draft = ""
+            s.status = "Added “$title”."
+        }
+        .Toggle { id, done } => {
+            let tok = token(mut s)?
+            let t = set_done(tok, s.list_id(), id, done)?
+            if find_task(s, id) is .Some(i) { s.tasks[i] = move t }
+            s.status = if done { "Marked done." } else { "Marked open." }
+        }
+        .Rename { id, title } => {
+            let tok = token(mut s)?
+            let t = rename_task(tok, s.list_id(), id, title)?
+            if find_task(s, id) is .Some(i) { s.tasks[i] = move t }
+            s.editing = ""
+            s.status = "Renamed."
+        }
+        .Delete { id } => {
+            let tok = token(mut s)?
+            delete_task(tok, s.list_id(), id)?
+            let kept: Vec<Task> = []
+            for t in s.tasks { if t.id != id { kept.push(t.clone()) } }
+            s.tasks = move kept
+            s.status = "Deleted."
+        }
+    }
+}
+
+/// Loads the first account's lists and tasks before the window opens (no message loop yet).
+pub fn State.preload(mut s: State)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random, http.Client } {
+    let cmds = ui.Cmds.new<Msg>()
+    for op in [Op.LoadLists, Op.LoadTasks] {
+        if op is .LoadTasks && s.lists.is_empty() { break }
+        match try run(mut s, op.clone(), mut cmds) {
+            .Ok(_) => {}
+            .Err(AppError { message }) => { s.status = "Error: $message"; break }
+        }
+    }
+    s.busy = false
+}
+
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random, http.Client } {
+    match move msg {
+        .AddAccount => start(mut s, mut cmds, "Finish signing in in your browser…", .SignIn)
+        .PickAccount(i) => {
+            if i < s.accounts.len() && !s.busy {
+                s.acct = i
+                s.lists = []
+                s.tasks = []
+                s.list = 0
+                start(mut s, mut cmds, "Loading lists…", .LoadLists)
+            }
+        }
+        .RemoveAccount(i) => {
+            if i < s.accounts.len() && !s.busy {
+                let .Ok(acc) = try s.accounts.remove(i) else { return }
+                let gone = acc.email.clone()
+                match try save_accounts(s.dir, saved(s)) {
+                    .Ok(_) => s.status = "Removed $gone."
+                    .Err(AppError { message }) => s.status = message
+                }
+                if s.acct >= s.accounts.len() { s.acct = 0 }
+                s.lists = []
+                s.tasks = []
+                if !s.accounts.is_empty() { start(mut s, mut cmds, "Loading lists…", .LoadLists) }
+            }
+        }
+        .PickList(i) => {
+            if i < s.lists.len() && !s.busy {
+                s.list = i
+                s.tasks = []
+                s.editing = ""
+                start(mut s, mut cmds, "Loading tasks…", .LoadTasks)
+            }
+        }
+        .Refresh => start(mut s, mut cmds, "Refreshing…", .LoadLists)
+        .Draft(t) => s.draft = move t
+        .Create => {
+            let title = s.draft.trim()
+            if !title.is_empty() && !s.lists.is_empty() { start(mut s, mut cmds, "Adding…", .Create { title }) }
+        }
+        .Toggle(i) => {
+            if s.tasks.get_view(i) is .Some(t) {
+                let id = t.id.clone()
+                let done = !t.done()
+                start(mut s, mut cmds, "Saving…", .Toggle { id, done })
+            }
+        }
+        .StartEdit(i) => {
+            if s.tasks.get_view(i) is .Some(t) {
+                s.editing = t.id.clone()
+                s.edit_text = t.title.clone()
+            }
+        }
+        .EditText(t) => s.edit_text = move t
+        .SaveEdit => {
+            let title = s.edit_text.trim()
+            if !s.editing.is_empty() && !title.is_empty() {
+                let id = s.editing.clone()
+                start(mut s, mut cmds, "Saving…", .Rename { id, title })
+            }
+        }
+        .CancelEdit => s.editing = ""
+        .Delete(i) => {
+            if s.tasks.get_view(i) is .Some(t) {
+                let id = t.id.clone()
+                start(mut s, mut cmds, "Deleting…", .Delete { id })
+            }
+        }
+        .Run(op) => {
+            s.busy = false
+            match try run(mut s, move op, mut cmds) {
+                .Ok(_) => {}
+                .Err(AppError { message }) => s.status = "Error: $message"
+            }
+        }
+    }
+}

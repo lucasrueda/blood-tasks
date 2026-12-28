@@ -1,0 +1,115 @@
+namespace blood_tasks
+
+// The window: accounts and lists on the left, the selected list's tasks on the right.
+
+priv const SIDEBAR_W: f32 = 250.0
+/// The window draws under a transparent title bar; keep content below the traffic lights.
+priv const TOP_INSET: f32 = 46.0
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg) })
+    let side = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets { top: TOP_INSET, left: 12.0, right: 12.0, bottom: 14.0 } })
+    let head = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(t.muted) })
+    let title = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) })
+    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    let row_on = v.style(ui.Style { bg: .Some(t.border), radius: 6.0, pad: ui.Insets.all(6.0) })
+    let row_off = v.style(ui.Style { hover_bg: .Some(t.border), radius: 6.0, pad: ui.Insets.all(6.0) })
+    let body = ui.Font.aligned(13.0, ui.FACE_REGULAR, .Left)
+    let open_text = v.style(ui.Style { font: body })
+    let done_text = v.style(ui.Style { font: body, color: .Some(t.subtle) })
+    let title_hit = v.style(ui.Style { radius: 5.0, pad: ui.Insets { top: 4.0, bottom: 4.0, left: 6.0, right: 6.0 }, hover_bg: .Some(t.border) })
+    let input = v.style(ui.Style { bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), radius: 7.0, font: body })
+    let input_spec = ui.FieldSpec { style: input }
+    let card = v.style(ui.Style {
+        radius: 10.0, corners: .Squircle, bg: .Some(t.surface)
+        border_w: 1.0, border: .Some(t.border), clip_children: true
+    })
+    let small = ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }
+    let primary = ui.kit.ButtonStyle { kind: .Primary, size: .Md, disabled: s.busy }
+
+    v.row("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        // ----- sidebar -----
+        v.col("side", ui.Box { w: .Fixed(SIDEBAR_W), h: .Fill, gap: 6.0, style: side }) { mut v =>
+            v.text("acc_h", "ACCOUNTS", head)
+            for i in 0..s.accounts.len() {
+                let a = s.accounts[i].clone()
+                let on = i == s.acct
+                v.row("acc$i", ui.Box { align: .Center, gap: 4.0, style: if on { row_on } else { row_off } }) { mut v =>
+                    v.on_click(Msg.PickAccount(i))
+                    v.text("acc_t$i", a.email, ui.StyleId.none())
+                    v.space()
+                    ui.kit.button(mut v, "acc_x$i", "✕", small, .Dark, Msg.RemoveAccount(i))
+                }
+            }
+            ui.kit.button(mut v, "add_acc", "+ Add account", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: s.busy }, .Dark, Msg.AddAccount)
+            v.rect("gap1", ui.Box { h: .Fixed(12.0) })
+            v.text("lists_h", "LISTS", head)
+            v.scroll("lists", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+                for i in 0..s.lists.len() {
+                    let l = s.lists[i].clone()
+                    v.row("list$i", ui.Box { style: if i == s.list { row_on } else { row_off } }) { mut v =>
+                        v.on_click(Msg.PickList(i))
+                        v.text("list_t$i", l.title, ui.StyleId.none())
+                    }
+                }
+            }
+        }
+
+        // ----- main pane -----
+        v.col("main", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets { top: TOP_INSET - 6.0, left: 22.0, right: 22.0, bottom: 14.0 } }) { mut v =>
+            let list_title = if s.lists.get_view(s.list) is .Some(l) { l.title.clone() } else { "Tasks" }
+            v.row("top", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.text("title", list_title, title)
+                v.space()
+                ui.kit.button(mut v, "refresh", "Refresh", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: s.busy || s.accounts.is_empty() }, .Dark, Msg.Refresh)
+            }
+            v.row("new", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.field("draft", "New task", s.draft, input_spec, { move t => Msg.Draft(move t) })
+                v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.Create)
+                ui.kit.button(mut v, "create", "Add", primary, .Dark, Msg.Create)
+            }
+            v.scroll("tasks", ui.Box { h: .Fill }) { mut v =>
+                v.col("card", ui.Box { style: card }) { mut v =>
+                    if s.tasks.is_empty() {
+                        v.col("empty", ui.Box { pad: ui.Insets.all(16.0) }) { mut v =>
+                            v.text("empty_t", if s.busy { "Loading…" } else { "No tasks." }, muted)
+                        }
+                    }
+                    for i in 0..s.tasks.len() {
+                        let task = s.tasks[i].clone()
+                        if i > 0 { ui.kit.divider_h(mut v, "d$i", .Dark) }
+                        v.row("t$i", ui.Box { align: .Center, gap: 6.0, pad: ui.Insets { top: 6.0, bottom: 6.0, left: 12.0, right: 8.0 } }) { mut v =>
+                            let state: ui.kit.CheckState = if task.done() { .Checked } else { .Unchecked }
+                            if s.editing == task.id {
+                                v.field("edit", "Title", s.edit_text, input_spec, { move t => Msg.EditText(move t) })
+                                ui.kit.button(mut v, "save$i", "Save", ui.kit.ButtonStyle { kind: .Primary, size: .Sm, disabled: s.busy }, .Dark, Msg.SaveEdit)
+                                ui.kit.button(mut v, "cancel$i", "Cancel", small, .Dark, Msg.CancelEdit)
+                            } else {
+                                v.row("cb$i", ui.Box { w: .Fixed(24.0) }) { mut v =>
+                                    ui.kit.checkbox(mut v, "c$i", "", state, Msg.Toggle(i), .Dark)
+                                }
+                                v.row("tt_box$i", ui.Box { style: title_hit }) { mut v =>
+                                    v.on_click(Msg.StartEdit(i))
+                                    v.text("tt$i", task.title, if task.done() { done_text } else { open_text })
+                                }
+                                ui.kit.button(mut v, "x$i", "✕", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: s.busy }, .Dark, Msg.Delete(i))
+                            }
+                        }
+                    }
+                }
+            }
+            v.text("status", s.status, muted)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), ui.WindowHost } {
+        let s = State.load(config_dir())
+        if !s.accounts.is_empty() { s.preload() }
+        ui.app.run("Blood Tasks", 900.0, 620.0, move s, draw, { mut s, move msg, mut cmds =>
+            update(mut s, move msg, mut cmds)
+        })
+    }
+}

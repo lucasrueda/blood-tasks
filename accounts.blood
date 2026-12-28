@@ -1,0 +1,177 @@
+namespace blood_tasks
+
+// Saved Google accounts, the OAuth client file, and the browser sign-in.
+//
+// Everything lives in `~/.config/blood-tasks/` (override with `BLOOD_TASKS_HOME`), created 0700:
+//   client_secret.json  the Google Cloud "Desktop app" OAuth client
+//   accounts.json       one refresh token per signed-in account
+
+/// A failure shown to the user in the status bar.
+@derive(Show)
+pub struct AppError { pub message: str }
+
+@derive(std.Json, Eq, Show)
+pub struct SavedAccount {
+    pub email: str
+    pub refresh_token: str
+}
+
+@derive(std.Json)
+pub struct AccountsFile {
+    pub accounts: Vec<SavedAccount> = []
+}
+
+pub fn config_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOOD_TASKS_HOME") is .Some(d) { return d }
+    let home = std.sys.Env.var("HOME") ?? "."
+    "$home/.config/blood-tasks"
+}
+
+priv fn ensure_dir(dir: str) needs { std.sys.Fs } fails { AppError } {
+    if std.sys.Fs.exists(dir) ?? false { return }
+    let parent = std.path.parent(dir) ?? "."
+    std.sys.Fs.make_dir_all(parent) catch { e => fail AppError { message: "cannot create $parent: $e" } }
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => fail AppError { message: "cannot create $dir: $e" } }
+}
+
+pub fn load_client(dir: str) -> Client needs { std.sys.Fs } fails { AppError } {
+    let path = "$dir/client_secret.json"
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail AppError { message: "missing $path (a Google Cloud Desktop OAuth client)" }
+        std.Malformed { .. } => fail AppError { message: "$path is not UTF-8" }
+    }
+    let f = std.json.decode<ClientFile>(text) catch { e => fail AppError { message: "bad $path: $e" } }
+    f.installed
+}
+
+pub fn load_accounts(dir: str) -> Vec<SavedAccount> needs { std.sys.Fs } fails { AppError } {
+    let path = "$dir/accounts.json"
+    if !(std.sys.Fs.exists(path) ?? false) { return [] }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail AppError { message: "cannot read $path" }
+        std.Malformed { .. } => fail AppError { message: "$path is not UTF-8" }
+    }
+    let f = std.json.decode<AccountsFile>(text) catch { e => fail AppError { message: "bad $path: $e" } }
+    f.accounts
+}
+
+pub fn save_accounts(dir: str, accounts: Vec<SavedAccount>) needs { std.sys.Fs } fails { AppError } {
+    ensure_dir(dir)?
+    let path = "$dir/accounts.json"
+    let text = std.json.encode(AccountsFile { accounts: accounts.clone() })
+    std.sys.write_text(path, text) catch { e => fail AppError { message: "cannot write $path: $e" } }
+}
+
+/// Adds or replaces the account with the same email, keeping order.
+pub fn upsert_account(mut accounts: Vec<SavedAccount>, move a: SavedAccount) -> u64 {
+    for i in 0..accounts.len() {
+        if accounts[i].email == a.email {
+            accounts[i] = move a
+            return i
+        }
+    }
+    accounts.push(move a)
+    accounts.len() - 1
+}
+
+// ---------- browser sign-in ----------
+
+priv const SIGNIN_TIMEOUT_NS: u64 = 180_000_000_000
+
+priv fn random_token(n: u64) -> str needs { std.sys.Random } fails { AppError } {
+    let raw = std.sys.Random.bytes(n) catch { e => fail AppError { message: "no randomness: $e" } }
+    pkce_verifier(raw.view_of())
+}
+
+priv fn open_browser(url: str) needs { std.sys.Process } fails { AppError } {
+    let cmd = std.sys.command("open")
+    std.sys.arg(mut cmd, url)
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail AppError { message: "could not open the browser" }
+        std.sys.Nonzero { .. } => fail AppError { message: "`open` failed for the sign-in URL" }
+    }
+}
+
+/// Waits for one connection on `listener`, giving up after the sign-in timeout.
+priv fn accept_before_deadline(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { AppError } {
+    std.sys.Net.set_nonblocking(listener, true) catch { e => fail AppError { message: "socket: $e" } }
+    let start = std.sys.Clock.now()
+    loop {
+        match move try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(fd) => {
+                std.sys.Net.set_nonblocking(fd, false) catch {
+                    e => {
+                        std.sys.Net.close_quiet(move fd)
+                        fail AppError { message: "socket: $e" }
+                    }
+                }
+                return move fd
+            }
+            .Err(_) => {}
+        }
+        if std.sys.Clock.now() - start > SIGNIN_TIMEOUT_NS {
+            fail AppError { message: "sign-in timed out (no answer from the browser in 3 minutes)" }
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+priv fn read_request(fd: std.os.Fd) -> str needs { std.sys.Net } fails { AppError } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4096) catch { e => fail AppError { message: "socket: $e" } }
+        if n == 0 || buf.len() > 16384 { break }
+        let text = buf.to_str() ?? ""
+        if text.contains("\r\n\r\n") { break }
+    }
+    buf.to_str() catch { std.Malformed { .. } => fail AppError { message: "bad redirect request" } }
+}
+
+pub fn html_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+priv fn reply_page(fd: std.os.Fd, ok: bool, detail: str) needs { std.sys.Net } {
+    let title = if ok { "Signed in" } else { "Sign-in failed" }
+    let body = "<!doctype html><meta charset=utf-8><title>$title</title><body style=\"font:16px system-ui;padding:40px\"><h2>$title</h2><p>${html_escape(detail)}</p><p>You can close this tab and return to Blood Tasks.</p>"
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(fd, std.bytes.of_str("$head$body").view_of()) ?? ()
+}
+
+/// Runs the OAuth loopback flow: opens the browser, waits for Google's redirect on 127.0.0.1,
+/// exchanges the code (PKCE) and returns the account's email and refresh token.
+pub fn sign_in(c: Client) -> SavedAccount
+    needs { std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Clock, http.Client }
+    fails { AppError } {
+    let verifier = random_token(32)?
+    let state = random_token(16)?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 }) catch {
+        e => fail AppError { message: "cannot listen on 127.0.0.1: $e" }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch { e => fail AppError { message: "socket: $e" } }
+    let redirect = "http://127.0.0.1:$port"
+    open_browser(auth_url(c, redirect, pkce_challenge(verifier), state))?
+    let fd = accept_before_deadline(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let request = read_request(fd)?
+    let code = callback_code(request, state) catch {
+        AuthError { message } => {
+            reply_page(fd, false, message)
+            fail AppError { message }
+        }
+    }
+    let tok = exchange_code(c, code, redirect, verifier) catch {
+        AppError { message } => {
+            reply_page(fd, false, "Token exchange failed: $message")
+            fail AppError { message }
+        }
+    }
+    if tok.refresh_token.is_empty() {
+        reply_page(fd, false, "Google sent no refresh token")
+        fail AppError { message: "Google sent no refresh token" }
+    }
+    let email = user_email(tok.access_token)?
+    reply_page(fd, true, "Signed in as $email.")
+    SavedAccount { email, refresh_token: tok.refresh_token.clone() }
+}

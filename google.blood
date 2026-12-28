@@ -1,0 +1,231 @@
+namespace blood_tasks
+
+// Google OAuth (installed-app flow with PKCE) and the Google Tasks REST API.
+
+pub const SCOPES: str = "openid email https://www.googleapis.com/auth/tasks"
+pub const AUTH_URL: str = "https://accounts.google.com/o/oauth2/v2/auth"
+pub const TOKEN_URL: str = "https://oauth2.googleapis.com/token"
+pub const USERINFO_URL: str = "https://openidconnect.googleapis.com/v1/userinfo"
+pub const TASKS_API: str = "https://tasks.googleapis.com/tasks/v1"
+
+/// The OAuth client, read from a Google Cloud "Desktop app" `client_secret.json`.
+@derive(std.Json)
+pub struct Client {
+    pub client_id: str
+    pub client_secret: str
+}
+
+@derive(std.Json)
+pub struct ClientFile {
+    pub installed: Client
+}
+
+@derive(std.Json)
+pub struct TokenReply {
+    pub access_token: str
+    @std.Json(omit_empty)
+    pub refresh_token: str = ""
+    pub expires_in: u64 = 3600
+}
+
+@derive(std.Json)
+pub struct UserInfo {
+    pub email: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TaskList {
+    pub id: str
+    pub title: str
+}
+
+@derive(std.Json)
+pub struct TaskListPage {
+    pub items: Vec<TaskList> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Task {
+    pub id: str = ""
+    pub title: str = ""
+    @std.Json(omit_empty)
+    pub notes: str = ""
+    pub status: str = "needsAction"
+}
+
+@derive(std.Json)
+pub struct TaskPage {
+    pub items: Vec<Task> = []
+    @std.Json(omit_empty)
+    pub nextPageToken: str = ""
+}
+
+@derive(std.Json)
+pub struct TitleBody { pub title: str }
+
+@derive(std.Json)
+pub struct StatusBody { pub status: str }
+
+pub fn Task.done(t: Task) -> bool { t.status == "completed" }
+
+// ---------- PKCE and URLs ----------
+
+/// A PKCE verifier: 32 random bytes as unpadded base64url (43 chars).
+pub fn pkce_verifier(raw: [u8]) -> str { std.enc.base64_str(raw, .UrlNoPad) }
+
+/// The S256 challenge for a verifier.
+pub fn pkce_challenge(verifier: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(verifier).view_of())
+    std.enc.base64_str(digest[0..32], .UrlNoPad)
+}
+
+priv fn push_param(mut s: str, first: bool, key: str, value: str) {
+    s.push(if first { "?" } else { "&" })
+    s.push(key)
+    s.push("=")
+    std.url.encode_component(mut s, value)
+}
+
+priv fn push_form(mut s: str, key: str, value: str) {
+    if !s.is_empty() { s.push("&") }
+    s.push(key)
+    s.push("=")
+    std.url.encode_form(mut s, value)
+}
+
+pub fn auth_url(c: Client, redirect: str, challenge: str, state: str) -> str {
+    let s = AUTH_URL.clone()
+    push_param(mut s, true, "client_id", c.client_id)
+    push_param(mut s, false, "redirect_uri", redirect)
+    push_param(mut s, false, "response_type", "code")
+    push_param(mut s, false, "scope", SCOPES)
+    push_param(mut s, false, "code_challenge", challenge)
+    push_param(mut s, false, "code_challenge_method", "S256")
+    push_param(mut s, false, "access_type", "offline")
+    push_param(mut s, false, "prompt", "consent select_account")
+    push_param(mut s, false, "state", state)
+    s
+}
+
+pub fn code_form(c: Client, code: str, redirect: str, verifier: str) -> str {
+    let s = ""
+    push_form(mut s, "client_id", c.client_id)
+    push_form(mut s, "client_secret", c.client_secret)
+    push_form(mut s, "code", code)
+    push_form(mut s, "code_verifier", verifier)
+    push_form(mut s, "redirect_uri", redirect)
+    push_form(mut s, "grant_type", "authorization_code")
+    s
+}
+
+pub fn refresh_form(c: Client, refresh_token: str) -> str {
+    let s = ""
+    push_form(mut s, "client_id", c.client_id)
+    push_form(mut s, "client_secret", c.client_secret)
+    push_form(mut s, "refresh_token", refresh_token)
+    push_form(mut s, "grant_type", "refresh_token")
+    s
+}
+
+/// Why a sign-in callback was refused.
+@derive(Show)
+pub struct AuthError { pub message: str }
+
+/// Reads `code` from the request line of the browser's redirect, `GET /?state=..&code=.. HTTP/1.1`.
+pub fn callback_code(request: str, want_state: str) -> str fails { AuthError } {
+    let line = request.lines().get_cloned(0) ?? ""
+    let parts = line.split(" ")
+    let target = parts.get_cloned(1) ?? ""
+    let q = target.find("?") catch { NotFound {} => fail AuthError { message: "no query in redirect" } }
+    let query = target[q + 1..target.len()].clone()
+    let err = std.url.query_param(query, "error") ?? ""
+    if !err.is_empty() { fail AuthError { message: "Google refused: $err" } }
+    let state = std.url.query_param(query, "state") ?? ""
+    if state != want_state { fail AuthError { message: "state mismatch" } }
+    let code = std.url.query_param(query, "code") ?? ""
+    if code.is_empty() { fail AuthError { message: "no code in redirect" } }
+    code
+}
+
+// ---------- HTTP calls ----------
+
+priv fn bearer(move r: http.ClientRequest, token: str) -> http.ClientRequest fails { AppError } {
+    r.with_bearer(token) catch { e => fail AppError { message: "bad token header: $e" } }
+}
+
+/// Sends `req`, requires a 2xx status, and decodes the JSON reply.
+priv fn send<T: std.Json>(move req: http.ClientRequest) -> T needs { http.Client } fails { AppError } {
+    let resp = http.Client.execute(req) catch { e => fail AppError { message: e.describe() } }
+    let ok = resp.filter_status_ok() catch { e => fail AppError { message: e.describe() } }
+    ok.json<T>() catch { e => fail AppError { message: e.describe() } }
+}
+
+priv fn send_empty(move req: http.ClientRequest) needs { http.Client } fails { AppError } {
+    let resp = http.Client.execute(req) catch { e => fail AppError { message: e.describe() } }
+    let _ = resp.filter_status_ok() catch { e => fail AppError { message: e.describe() } }
+}
+
+priv fn form_post(url: str, body: str) -> http.ClientRequest fails { AppError } {
+    let r = http.ClientRequest.post(url).with_header("Content-Type", "application/x-www-form-urlencoded") catch {
+        e => fail AppError { message: "bad header: $e" }
+    }
+    r.with_bytes_body(std.bytes.of_str(body))
+}
+
+pub fn exchange_code(c: Client, code: str, redirect: str, verifier: str) -> TokenReply needs { http.Client } fails { AppError } {
+    send<TokenReply>(form_post(TOKEN_URL, code_form(c, code, redirect, verifier))?)?
+}
+
+pub fn refresh_access(c: Client, refresh_token: str) -> TokenReply needs { http.Client } fails { AppError } {
+    send<TokenReply>(form_post(TOKEN_URL, refresh_form(c, refresh_token))?)?
+}
+
+pub fn user_email(token: str) -> str needs { http.Client } fails { AppError } {
+    send<UserInfo>(bearer(http.ClientRequest.get(USERINFO_URL), token)?)?.email
+}
+
+priv fn seg(x: str) -> str {
+    let s = ""
+    std.url.encode_component(mut s, x)
+    s
+}
+
+pub fn list_tasklists(token: str) -> Vec<TaskList> needs { http.Client } fails { AppError } {
+    send<TaskListPage>(bearer(http.ClientRequest.get("$TASKS_API/users/@me/lists?maxResults=100"), token)?)?.items
+}
+
+pub fn list_tasks(token: str, list: str) -> Vec<Task> needs { http.Client } fails { AppError } {
+    let out: Vec<Task> = []
+    let page = ""
+    loop {
+        let url = "$TASKS_API/lists/${seg(list)}/tasks?showCompleted=true&showHidden=true&maxResults=100"
+        if !page.is_empty() { url.push("&pageToken=${seg(page)}") }
+        let got = send<TaskPage>(bearer(http.ClientRequest.get(url), token)?)?
+        for t in got.items { out.push(t.clone()) }
+        if got.nextPageToken.is_empty() { break }
+        page = got.nextPageToken.clone()
+    }
+    out
+}
+
+priv fn task_url(list: str, id: str) -> str { "$TASKS_API/lists/${seg(list)}/tasks/${seg(id)}" }
+
+pub fn create_task(token: str, list: str, title: str) -> Task needs { http.Client } fails { AppError } {
+    let req = bearer(http.ClientRequest.post("$TASKS_API/lists/${seg(list)}/tasks"), token)?
+    send<Task>(req.with_json(TitleBody { title: title.clone() }))?
+}
+
+pub fn rename_task(token: str, list: str, id: str, title: str) -> Task needs { http.Client } fails { AppError } {
+    let req = bearer(http.ClientRequest.patch(task_url(list, id)), token)?
+    send<Task>(req.with_json(TitleBody { title: title.clone() }))?
+}
+
+pub fn set_done(token: str, list: str, id: str, done: bool) -> Task needs { http.Client } fails { AppError } {
+    let status = if done { "completed" } else { "needsAction" }
+    let req = bearer(http.ClientRequest.patch(task_url(list, id)), token)?
+    send<Task>(req.with_json(StatusBody { status }))?
+}
+
+pub fn delete_task(token: str, list: str, id: str) needs { http.Client } fails { AppError } {
+    send_empty(bearer(http.ClientRequest.delete(task_url(list, id)), token)?)?
+}

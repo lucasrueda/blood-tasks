@@ -1,0 +1,23 @@
+namespace blood_tasks
+
+test "accounts round-trip through the config dir" {
+    provide { std.sys.MemFs } {
+        let dir = "/cfg/blood-tasks"
+        assert load_accounts(dir)?.len() == 0
+        let accs: Vec<SavedAccount> = []
+        let _ = upsert_account(mut accs, SavedAccount { email: "a@x.com", refresh_token: "r1" })
+        let _ = upsert_account(mut accs, SavedAccount { email: "b@x.com", refresh_token: "r2" })
+        let ix = upsert_account(mut accs, SavedAccount { email: "a@x.com", refresh_token: "r3" })
+        assert ix == 0 && accs.len() == 2
+        save_accounts(dir, accs)?
+        let back = load_accounts(dir)?
+        assert back == accs && back[0].refresh_token == "r3"
+    }
+}
+
+test "a missing client file says what to do" {
+    provide { std.sys.MemFs } {
+        let r = try load_client("/nowhere")
+        assert r.is_err()
+    }
+}
